@@ -10,6 +10,8 @@ from authlib.common.encoding import to_bytes
 from authlib.common.encoding import to_unicode
 from authlib.common.encoding import urlsafe_b64encode
 from authlib.jose import JsonWebEncryption
+from authlib.jose import KeySelectionError
+from authlib.jose import KeySet
 from authlib.jose import OctKey
 from authlib.jose import OKPKey
 from authlib.jose import errors
@@ -1573,3 +1575,164 @@ def test_generic_deserialize_for_json_serialization_string():
 
     rv = jwe.deserialize(data_as_string, bob_key, sender_key=alice_key)
     assert rv["payload"] == b"hello"
+
+
+def test_compact_jwe_with_key_set():
+    jwe = JsonWebEncryption()
+    enc_key = OctKey.import_key(
+        "0123456789abcdef", {"kid": "w1", "use": "enc", "alg": "A128KW"}
+    )
+    key_set = KeySet([enc_key])
+    protected = {"alg": "A128KW", "enc": "A128GCM", "kid": "w1"}
+
+    encrypted = jwe.serialize_compact(protected, b"secret payload", key_set)
+    rv = jwe.deserialize_compact(encrypted, key_set)
+    assert rv["payload"] == b"secret payload"
+
+    # a signature key must never be used to decrypt
+    sig_key = OctKey.import_key(
+        "secret-one", {"kid": "w1", "use": "sig", "alg": "A128KW"}
+    )
+    with pytest.raises(KeySelectionError):
+        jwe.deserialize_compact(encrypted, KeySet([sig_key]))
+
+
+def test_compact_jwe_key_set_unknown_kid():
+    jwe = JsonWebEncryption()
+    enc_key = OctKey.import_key(
+        "0123456789abcdef", {"kid": "w1", "use": "enc", "alg": "A128KW"}
+    )
+    encrypted = jwe.serialize_compact(
+        {"alg": "A128KW", "enc": "A128GCM", "kid": "w1"},
+        b"secret payload",
+        KeySet([enc_key]),
+    )
+    other = OctKey.import_key(
+        "0123456789abcdef", {"kid": "w2", "use": "enc", "alg": "A128KW"}
+    )
+    with pytest.raises(KeySelectionError):
+        jwe.deserialize_compact(encrypted, KeySet([other]))
+
+
+def test_json_jwe_with_key_set_resolves_per_recipient():
+    jwe = JsonWebEncryption()
+
+    bob_key = OKPKey.import_key(
+        {
+            "kty": "OKP",
+            "crv": "X25519",
+            "kid": "bob-key-2",
+            "x": "BT7aR0ItXfeDAldeeOlXL_wXqp-j5FltT0vRSG16kRw",
+            "d": "1gDirl_r_Y3-qUa3WXHgEXrrEHngWThU3c9zj9A2uBg",
+        }
+    )
+    charlie_key = OKPKey.import_key(
+        {
+            "kty": "OKP",
+            "crv": "X25519",
+            "kid": "2021-05-06",
+            "x": "q-LsvU772uV_2sPJhfAIq-3vnKNVefNoIlvyvg1hrnE",
+            "d": "Jcv8gklhMjC0b-lsk5onBbppWAx5ncNtbM63Jr9xBQE",
+        }
+    )
+    key_set = KeySet([bob_key, charlie_key])
+
+    header_obj = {
+        "protected": {
+            "alg": "ECDH-ES+A256KW",
+            "enc": "A256GCM",
+            "apu": "QWxpY2U",
+            "apv": "Qm9iIGFuZCBDaGFybGll",
+        },
+        "recipients": [
+            {"header": {"kid": "bob-key-2"}},
+            {"header": {"kid": "2021-05-06"}},
+        ],
+    }
+
+    data = jwe.serialize_json(header_obj, b"Three is a magic number.", key_set)
+
+    for _ in range(2):
+        rv = jwe.deserialize_json(data, key_set)
+        assert rv["payload"] == b"Three is a magic number."
+
+
+def test_json_jwe_key_set_uses_one_generation_view():
+    jwe = JsonWebEncryption()
+
+    bob_key = OKPKey.import_key(
+        {
+            "kty": "OKP",
+            "crv": "X25519",
+            "kid": "bob-key-2",
+            "x": "BT7aR0ItXfeDAldeeOlXL_wXqp-j5FltT0vRSG16kRw",
+            "d": "1gDirl_r_Y3-qUa3WXHgEXrrEHngWThU3c9zj9A2uBg",
+        }
+    )
+    charlie_key = OKPKey.import_key(
+        {
+            "kty": "OKP",
+            "crv": "X25519",
+            "kid": "2021-05-06",
+            "x": "q-LsvU772uV_2sPJhfAIq-3vnKNVefNoIlvyvg1hrnE",
+            "d": "Jcv8gklhMjC0b-lsk5onBbppWAx5ncNtbM63Jr9xBQE",
+        }
+    )
+    key_set = KeySet([bob_key, charlie_key])
+    header_obj = {
+        "protected": {"alg": "ECDH-ES+A256KW", "enc": "A256GCM"},
+        "recipients": [
+            {"header": {"kid": "bob-key-2"}},
+            {"header": {"kid": "2021-05-06"}},
+        ],
+    }
+    data = jwe.serialize_json(header_obj, b"Three is a magic number.", key_set)
+
+    # pin the generation, then rotate the live set: the in-flight view must
+    # still be able to decrypt using the old generation
+    snapshot = key_set._snapshot()
+    rotated_bob = OKPKey.generate_key("X25519", {"kid": "bob-key-2"}, is_private=True)
+    key_set.replace([rotated_bob, charlie_key])
+
+    rv = jwe.deserialize_json(data, snapshot)
+    assert rv["payload"] == b"Three is a magic number."
+
+
+def test_json_jwe_key_set_unknown_recipient_kid():
+    jwe = JsonWebEncryption()
+
+    bob_key = OKPKey.import_key(
+        {
+            "kty": "OKP",
+            "crv": "X25519",
+            "kid": "bob-key-2",
+            "x": "BT7aR0ItXfeDAldeeOlXL_wXqp-j5FltT0vRSG16kRw",
+            "d": "1gDirl_r_Y3-qUa3WXHgEXrrEHngWThU3c9zj9A2uBg",
+        }
+    )
+    key_set = KeySet([bob_key])
+    header_obj = {
+        "protected": {"alg": "ECDH-ES+A256KW", "enc": "A256GCM"},
+        "recipients": [{"header": {"kid": "bob-key-2"}}],
+    }
+    data = jwe.serialize_json(header_obj, b"Three is a magic number.", key_set)
+    data["recipients"][0]["header"]["kid"] = "unknown"
+
+    with pytest.raises(errors.KeyMismatchError):
+        jwe.deserialize_json(data, key_set)
+
+
+def test_callable_returning_key_set():
+    jwe = JsonWebEncryption()
+    enc_key = OctKey.import_key(
+        "0123456789abcdef", {"kid": "w1", "use": "enc", "alg": "A128KW"}
+    )
+    key_set = KeySet([enc_key])
+
+    def load_key(header, payload=None):
+        return key_set
+
+    protected = {"alg": "A128KW", "enc": "A128GCM", "kid": "w1"}
+    encrypted = jwe.serialize_compact(protected, b"secret payload", load_key)
+    rv = jwe.deserialize_compact(encrypted, load_key)
+    assert rv["payload"] == b"secret payload"

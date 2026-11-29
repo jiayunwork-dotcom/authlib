@@ -45,3 +45,55 @@ Import a key with::
 
 You may pass extra parameters into ``import_key`` method, available parameters can
 be found on :rfc:`7517#section-4`.
+
+Key Set Rotation and Resolution
+-------------------------------
+
+A :class:`KeySet` holds the keys used to verify, sign, encrypt or decrypt
+JOSE objects. It can be rotated atomically with :meth:`KeySet.replace`: the
+new sequence is validated and copied before the stored keys are swapped, and
+every successful replacement increments ``KeySet.generation``. A failed
+replacement raises :class:`authlib.jose.errors.KeySelectionError` and leaves
+the previous set untouched::
+
+    from authlib.jose import JsonWebKey, KeySet
+
+    key_set = JsonWebKey.import_key_set(jwks_data)
+    old_generation = key_set.generation
+
+    # validation happens first; on failure the old set is still in place
+    key_set.replace(JsonWebKey.import_key_set(new_jwks_data).keys)
+    assert key_set.generation == old_generation + 1
+
+When a JWS, JWE or JWT entry point receives a :class:`KeySet`, it resolves
+the key with :meth:`KeySet.resolve` instead of blindly picking the first key.
+``resolve(header, operation)`` accepts the operations ``verify``, ``sign``,
+``decrypt`` and ``encrypt``, requires an ``alg`` in the header and:
+
+- when the header contains a ``kid``, only keys with that kid are considered;
+- without a ``kid``, the key is only returned when it is the unique key that
+  fits the request;
+- each candidate is checked against its ``use``, ``key_ops``, declared
+  ``alg`` and key type;
+- duplicated ``kid`` values, missing candidates or several candidates raise
+  :class:`~authlib.jose.errors.KeySelectionError`.
+
+The JWS/JWE compact and JSON entry points and :meth:`JsonWebToken.decode`
+all use this single resolution path. Multi-signature and multi-recipient
+JSON serializations pin one generation view for the whole call, so a
+rotation taking place during the call cannot mix keys from two generations::
+
+    from authlib.jose import JsonWebSignature, KeySelectionError
+
+    jws = JsonWebSignature()
+    data = jws.deserialize_compact(token, key_set)
+
+    # rotating the set never affects an already running verification
+    key_set.replace(new_keys)
+
+    # ambiguous or unusable keys are reported explicitly, never guessed
+    try:
+        jws.deserialize_compact(token, key_set)
+    except KeySelectionError as error:
+        print(error.reason)
+

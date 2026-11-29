@@ -9,6 +9,7 @@ from authlib.jose.errors import DecodeError
 from authlib.jose.errors import InvalidAlgorithmForMultipleRecipientsMode
 from authlib.jose.errors import InvalidHeaderParameterNameError
 from authlib.jose.errors import KeyMismatchError
+from authlib.jose.errors import KeySelectionError
 from authlib.jose.errors import MissingAlgorithmError
 from authlib.jose.errors import MissingEncryptionAlgorithmError
 from authlib.jose.errors import UnsupportedAlgorithmError
@@ -17,6 +18,7 @@ from authlib.jose.errors import UnsupportedEncryptionAlgorithmError
 from authlib.jose.rfc7516.models import JWEAlgorithmWithTagAwareKeyAgreement
 from authlib.jose.rfc7516.models import JWEHeader
 from authlib.jose.rfc7516.models import JWESharedHeader
+from authlib.jose.rfc7517 import KeySet
 from authlib.jose.util import ensure_dict
 from authlib.jose.util import extract_header
 from authlib.jose.util import extract_segment
@@ -97,7 +99,7 @@ class JsonWebEncryption:
         self._validate_sender_key(sender_key, alg)
         self._validate_private_headers(protected, alg)
 
-        key = prepare_key(alg, protected, key)
+        key = prepare_key(alg, protected, key, operation="encrypt")
         if sender_key is not None:
             sender_key = alg.prepare_key(sender_key)
 
@@ -289,7 +291,10 @@ class JsonWebEncryption:
 
         jwe_aad = header_obj.get("aad")
 
-        if len(keys) != len(recipients):
+        # a single KeySet resolves one key per recipient; any other key
+        # material follows the legacy one-key-per-recipient count rule
+        key_set = keys[0] if len(keys) == 1 and isinstance(keys[0], KeySet) else None
+        if key_set is None and len(keys) != len(recipients):
             raise ValueError(
                 f"Count of recipient keys {len(keys)} does not equal to count of recipients {len(recipients)}"
             )
@@ -303,6 +308,19 @@ class JsonWebEncryption:
         self._validate_private_headers(shared_header, alg)
         for recipient in recipients:
             self._validate_private_headers(recipient["header"], alg)
+
+        # pin one generation view for the whole multi-recipient encryption
+        if key_set is not None:
+            key_set = _pin_key_set(key_set)
+            resolved_keys = []
+            for recipient in recipients:
+                recipient_header = JWEHeader(
+                    shared_header.protected,
+                    shared_header.unprotected,
+                    recipient["header"],
+                )
+                resolved_keys.append(key_set.resolve(recipient_header, "encrypt"))
+            keys = resolved_keys
 
         for i in range(len(keys)):
             keys[i] = prepare_key(alg, recipients[i]["header"], keys[i])
@@ -482,7 +500,7 @@ class JsonWebEncryption:
             # Ignore separately provided kid, extract essentially key only
             key = key[1]
 
-        key = prepare_key(alg, protected, key)
+        key = prepare_key(alg, protected, key, operation="decrypt")
 
         if sender_key is not None:
             sender_key = alg.prepare_key(sender_key)
@@ -531,6 +549,10 @@ class JsonWebEncryption:
         obj = ensure_dict(obj, "JWE")
         obj = deepcopy(obj)
 
+        # pin one generation view for the whole multi-recipient decryption
+        # so a rotation cannot mix keys of two generations
+        key = _pin_key_set(key)
+
         if "protected" in obj:
             protected = extract_header(to_bytes(obj["protected"]), DecodeError)
         else:
@@ -573,31 +595,75 @@ class JsonWebEncryption:
         for recipient in recipients:
             self._validate_private_headers(recipient["header"], alg)
 
-        kid = None
+        tuple_kid = None
         if isinstance(key, tuple) and len(key) == 2:
             # Extract separately provided kid and essentially key
-            kid = key[0]
+            tuple_kid = key[0]
             key = key[1]
 
-        key = alg.prepare_key(key)
-
-        if kid is None:
-            # If kid has not been provided separately, try to get it from key itself
-            kid = key.kid
+        key_set = key if isinstance(key, KeySet) else None
+        if key_set is None:
+            key = alg.prepare_key(key)
+            kid = tuple_kid
+            if kid is None:
+                # If kid has not been provided separately, try to get it
+                # from key itself
+                kid = key.kid
+        else:
+            # The recipient key is resolved lazily per recipient below, from
+            # the pinned generation view. A KeySet never falls back to an
+            # arbitrary first key: a missing or ambiguous candidate raises
+            # KeySelectionError.
+            kid = tuple_kid
 
         if sender_key is not None:
             sender_key = alg.prepare_key(sender_key)
 
-        def _unwrap_with_sender_key_and_tag(ek, header):
-            return alg.unwrap(enc, ek, header, key, sender_key, tag)
+        def _unwrap_with_sender_key_and_tag(ek, header, unwrap_key=None):
+            return alg.unwrap(enc, ek, header, unwrap_key or key, sender_key, tag)
 
-        def _unwrap_with_sender_key_and_without_tag(ek, header):
-            return alg.unwrap(enc, ek, header, key, sender_key)
+        def _unwrap_with_sender_key_and_without_tag(ek, header, unwrap_key=None):
+            return alg.unwrap(enc, ek, header, unwrap_key or key, sender_key)
 
-        def _unwrap_without_sender_key_and_tag(ek, header):
-            return alg.unwrap(enc, ek, header, key)
+        def _unwrap_without_sender_key_and_tag(ek, header, unwrap_key=None):
+            return alg.unwrap(enc, ek, header, unwrap_key or key)
 
         def _unwrap_for_matching_recipient(unwrap_func):
+            if key_set is not None:
+                # Select the key for each recipient from the same generation
+                # view. Configuration errors (duplicated kid, use/alg/kty
+                # conflicts) propagate immediately; only a plain lack of
+                # candidates lets us try the next recipient.
+                resolved = []
+                for recipient in recipients:
+                    resolve_header = JWEHeader(
+                        protected, unprotected, recipient["header"]
+                    )
+                    if kid is not None and "kid" not in resolve_header:
+                        # honor a kid supplied through the (kid, key) form
+                        resolve_header["kid"] = kid
+                    try:
+                        recipient_key = key_set.resolve(resolve_header, "decrypt")
+                    except KeySelectionError as exc:
+                        if exc.reason != KeySelectionError.NOT_FOUND:
+                            raise
+                        continue
+                    resolved.append((recipient, recipient_key))
+
+                if not resolved:
+                    raise KeyMismatchError()
+
+                errors = []
+                for recipient, recipient_key in resolved:
+                    header = JWEHeader(protected, unprotected, recipient["header"])
+                    try:
+                        return unwrap_func(
+                            recipient["encrypted_key"], header, recipient_key
+                        )
+                    except Exception as e:
+                        errors.append(e)
+                raise errors[-1]
+
             if kid is not None:
                 for recipient in recipients:
                     if recipient["header"].get("kid") == kid:
@@ -767,7 +833,22 @@ class JsonWebEncryption:
                 raise InvalidHeaderParameterNameError(k)
 
 
-def prepare_key(alg, header, key):
-    if callable(key):
+def prepare_key(alg, header, key, operation="encrypt"):
+    # a callable may itself return a KeySet, so keep unwrapping until a
+    # concrete key (or KeySet) is available before resolving
+    while callable(key):
         key = key(header, None)
+    if isinstance(key, KeySet):
+        key = _pin_key_set(key).resolve(header, operation)
     return alg.prepare_key(key)
+
+
+def _pin_key_set(key):
+    """Pin a KeySet to its current generation for the whole call.
+
+    Plain keys, callables and any other accepted key material are returned
+    unchanged to preserve the legacy behavior.
+    """
+    if isinstance(key, KeySet):
+        return key._snapshot()
+    return key

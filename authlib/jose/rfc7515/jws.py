@@ -8,6 +8,7 @@ from authlib.jose.errors import InvalidCritHeaderParameterNameError
 from authlib.jose.errors import InvalidHeaderParameterNameError
 from authlib.jose.errors import MissingAlgorithmError
 from authlib.jose.errors import UnsupportedAlgorithmError
+from authlib.jose.rfc7517 import KeySet
 from authlib.jose.util import ensure_dict
 from authlib.jose.util import extract_header
 from authlib.jose.util import extract_segment
@@ -68,7 +69,8 @@ class JsonWebSignature:
         jws_header = JWSHeader(protected, None)
         self._validate_private_headers(protected)
         self._validate_crit_headers(protected)
-        algorithm, key = self._prepare_algorithm_key(protected, payload, key)
+        key = _pin_key_set(key)
+        algorithm, key = self._prepare_algorithm_key(protected, payload, key, "sign")
 
         protected_segment = json_b64encode(jws_header.protected)
         payload_segment = urlsafe_b64encode(to_bytes(payload))
@@ -109,7 +111,8 @@ class JsonWebSignature:
 
         signature = _extract_signature(signature_segment)
         rv = JWSObject(jws_header, payload, "compact")
-        algorithm, key = self._prepare_algorithm_key(jws_header, payload, key)
+        key = _pin_key_set(key)
+        algorithm, key = self._prepare_algorithm_key(jws_header, payload, key, "verify")
         if algorithm.verify(signing_input, signature, key):
             return rv
         raise BadSignatureError(rv)
@@ -135,6 +138,8 @@ class JsonWebSignature:
         header dict to generate standard JSON Serialization.
         """
         payload_segment = json_b64encode(payload)
+        # pin one generation view for the whole multi-signature serialization
+        key = _pin_key_set(key)
 
         def _sign(jws_header):
             self._validate_private_headers(jws_header)
@@ -143,7 +148,7 @@ class JsonWebSignature:
             # against the protected header parameters.
             self._reject_unprotected_crit(jws_header.header)
             self._validate_crit_headers(jws_header.protected)
-            _alg, _key = self._prepare_algorithm_key(jws_header, payload, key)
+            _alg, _key = self._prepare_algorithm_key(jws_header, payload, key, "sign")
 
             protected_segment = json_b64encode(jws_header.protected)
             signing_input = b".".join([protected_segment, payload_segment])
@@ -177,6 +182,10 @@ class JsonWebSignature:
         :raise: BadSignatureError
         """
         obj = ensure_dict(obj, "JWS")
+
+        # pin one generation view for the whole (possibly multi-signature)
+        # verification so a rotation cannot mix keys of two generations
+        key = _pin_key_set(key)
 
         payload_segment = obj.get("payload")
         if payload_segment is None:
@@ -257,7 +266,7 @@ class JsonWebSignature:
             return self.deserialize_json(s, key, decode)
         return self.deserialize_compact(s, key, decode)
 
-    def _prepare_algorithm_key(self, header, payload, key):
+    def _prepare_algorithm_key(self, header, payload, key, operation):
         if "alg" not in header:
             raise MissingAlgorithmError()
 
@@ -272,8 +281,12 @@ class JsonWebSignature:
         elif alg not in self._algorithms:
             raise UnsupportedAlgorithmError()
 
-        if callable(key):
+        # a callable may itself return a KeySet, so keep unwrapping until a
+        # concrete key (or KeySet) is available before resolving
+        while callable(key):
             key = key(header, payload)
+        if isinstance(key, KeySet):
+            key = key.resolve(header, operation)
         key = algorithm.prepare_key(key)
         return algorithm, key
 
@@ -333,7 +346,7 @@ class JsonWebSignature:
         # protected header.
         self._validate_crit_headers(protected)
         jws_header = JWSHeader(protected, header)
-        algorithm, key = self._prepare_algorithm_key(jws_header, payload, key)
+        algorithm, key = self._prepare_algorithm_key(jws_header, payload, key, "verify")
         signing_input = b".".join([protected_segment, payload_segment])
         signature = _extract_signature(to_bytes(signature_segment))
         if algorithm.verify(signing_input, signature, key):
@@ -351,3 +364,14 @@ def _extract_signature(signature_segment):
 
 def _extract_payload(payload_segment):
     return extract_segment(payload_segment, DecodeError, "payload")
+
+
+def _pin_key_set(key):
+    """Pin a KeySet to its current generation for the whole call.
+
+    Plain keys, callables and any other accepted key material are returned
+    unchanged to preserve the legacy behavior.
+    """
+    if isinstance(key, KeySet):
+        return key._snapshot()
+    return key

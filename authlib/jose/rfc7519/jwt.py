@@ -93,7 +93,11 @@ class JsonWebToken:
         if claims_cls is None:
             claims_cls = JWTClaims
 
-        if callable(key):
+        if isinstance(key, KeySet):
+            # let JWS/JWE resolve the key through KeySet.resolve so that
+            # kid, use, key_ops, alg and key type are checked consistently
+            load_key = key
+        elif callable(key):
             load_key = key
         else:
             load_key = create_load_key(prepare_raw_key(key))
@@ -137,14 +141,10 @@ def prepare_raw_key(raw):
 
 def find_encode_key(key, header):
     if isinstance(key, KeySet):
-        kid = header.get("kid")
-        if kid:
-            return key.find_by_kid(kid)
-
-        rv = random.choice(key.keys)
-        # use side effect to add kid value into header
-        header["kid"] = rv.kid
-        return rv
+        # KeySets are resolved by the JWS/JWE serialization entry points
+        # through KeySet.resolve, so that use, key_ops, alg and key type are
+        # checked with the same rules as on decode.
+        return key
 
     if isinstance(key, dict) and "keys" in key:
         keys = key["keys"]
@@ -169,9 +169,6 @@ def find_encode_key(key, header):
 
 def create_load_key(key):
     def load_key(header, payload):
-        if isinstance(key, KeySet):
-            return key.find_by_kid(header.get("kid"))
-
         if isinstance(key, dict) and "keys" in key:
             keys = key["keys"]
             kid = header.get("kid")

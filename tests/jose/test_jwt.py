@@ -13,6 +13,8 @@ from authlib.common.encoding import urlsafe_b64encode
 from authlib.jose import JsonWebKey
 from authlib.jose import JsonWebToken
 from authlib.jose import JWTClaims
+from authlib.jose import KeySelectionError
+from authlib.jose import KeySet
 from authlib.jose import OctKey
 from authlib.jose import errors
 from authlib.jose import jwt
@@ -423,6 +425,62 @@ def test_use_jwks_single_kid_keyset():
     assert data.count(b".") == 2
     claims = jwt.decode(data, JsonWebKey.import_key_set(pub_key))
     assert claims["name"] == "hi"
+
+
+def _jwt_oct_keys():
+    key1 = OctKey.import_key("secret-one", {"kid": "k1", "use": "sig", "alg": "HS256"})
+    key2 = OctKey.import_key("secret-two", {"kid": "k2", "use": "sig", "alg": "HS256"})
+    return key1, key2, KeySet([key1, key2])
+
+
+def test_jwt_encode_decode_with_key_set():
+    _jwt = JsonWebToken(["HS256"])
+    key1, _, key_set = _jwt_oct_keys()
+
+    data = _jwt.encode({"alg": "HS256", "kid": "k1"}, {"sub": "alice"}, key_set)
+    claims = _jwt.decode(data, key_set)
+    assert claims["sub"] == "alice"
+
+    # the single-key case still works without a kid in the header
+    single = KeySet([key1])
+    data = _jwt.encode({"alg": "HS256"}, {"sub": "bob"}, single)
+    assert _jwt.decode(data, single)["sub"] == "bob"
+
+
+def test_jwt_decode_key_set_does_not_fall_back_to_first_key():
+    _jwt = JsonWebToken(["HS256"])
+    key1, key2, key_set = _jwt_oct_keys()
+
+    data = _jwt.encode({"alg": "HS256", "kid": "k1"}, {"sub": "alice"}, key_set)
+
+    with pytest.raises(KeySelectionError):
+        _jwt.decode(data, KeySet([key2]))
+
+
+def test_jwt_decode_key_set_rejects_wrong_use():
+    _jwt = JsonWebToken(["HS256", "A128KW", "A128GCM"])
+    key1, _, key_set = _jwt_oct_keys()
+    data = _jwt.encode({"alg": "HS256", "kid": "k1"}, {"sub": "alice"}, key_set)
+
+    enc_key = OctKey.import_key("0123456789abcdef", {"kid": "k1", "use": "enc"})
+    with pytest.raises(KeySelectionError):
+        _jwt.decode(data, KeySet([enc_key]))
+
+
+def test_jwt_key_set_generation_rotation():
+    _jwt = JsonWebToken(["HS256"])
+    key1, key2, key_set = _jwt_oct_keys()
+    data = _jwt.encode({"alg": "HS256", "kid": "k1"}, {"sub": "alice"}, key_set)
+
+    snapshot = key_set._snapshot()
+    assert key_set.generation == snapshot.generation
+    key_set.replace([key2])
+    assert key_set.generation == 1
+
+    # the snapshot still carries the old generation and verifies the token
+    assert _jwt.decode(data, snapshot)["sub"] == "alice"
+    with pytest.raises(KeySelectionError):
+        _jwt.decode(data, key_set)
 
 
 def test_with_ec():

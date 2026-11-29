@@ -65,6 +65,34 @@ class KeyMismatchError(JoseError):
     description = "Key does not match to any recipient"
 
 
+class KeySelectionError(JoseError):
+    """Raised when a :class:`~authlib.jose.rfc7517.KeySet` cannot resolve
+    exactly one key for a given JOSE header and operation."""
+
+    error = "key_selection_error"
+
+    #: no key of the set matches the header / operation constraints
+    NOT_FOUND = "not_found"
+    #: several keys match the header / operation constraints
+    MULTIPLE = "multiple"
+    #: the same ``kid`` is shared by keys that do not all match
+    AMBIGUOUS_KID = "ambiguous_kid"
+    #: a key declares a ``use`` that does not fit the operation
+    USE_CONFLICT = "use_conflict"
+    #: a key declares ``key_ops`` that do not contain the operation
+    KEY_OPS_CONFLICT = "key_ops_conflict"
+    #: a key declares an ``alg`` different from the header algorithm
+    ALG_CONFLICT = "alg_conflict"
+    #: the key type is not supported by the header algorithm
+    KTY_CONFLICT = "kty_conflict"
+
+    def __init__(self, description=None, *, reason=None, operation=None, header=None):
+        self.reason = reason
+        self.operation = operation
+        self.header = dict(header) if header is not None else None
+        super().__init__(description=description)
+
+
 class MissingEncryptionAlgorithmError(JoseError):
     error = "missing_encryption_algorithm"
     description = "Missing 'enc' in header"

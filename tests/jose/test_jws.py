@@ -3,6 +3,9 @@ import json
 import pytest
 
 from authlib.jose import JsonWebSignature
+from authlib.jose import KeySelectionError
+from authlib.jose import KeySet
+from authlib.jose import OctKey
 from authlib.jose import errors
 from tests.util import read_file_path
 
@@ -326,3 +329,88 @@ def test_deserialize_json_empty_signatures():
 
     with pytest.raises(errors.BadSignatureError):
         jws.deserialize_json(data, "secret")
+
+
+def _signing_keys():
+    key1 = OctKey.import_key("secret-one", {"kid": "k1", "use": "sig", "alg": "HS256"})
+    key2 = OctKey.import_key("secret-two", {"kid": "k2", "use": "sig", "alg": "HS256"})
+    return key1, key2, KeySet([key1, key2])
+
+
+def test_compact_jws_with_key_set():
+    jws = JsonWebSignature(algorithms=["HS256"])
+    key1, key2, key_set = _signing_keys()
+
+    token = jws.serialize_compact({"alg": "HS256", "kid": "k1"}, b"hello", key_set)
+    data = jws.deserialize_compact(token, key_set)
+    assert data["payload"] == b"hello"
+
+    # an unknown kid must not silently fall back to the first key
+    with pytest.raises(KeySelectionError):
+        jws.deserialize_compact(token, KeySet([key2]))
+
+
+def test_compact_jws_key_set_rejects_wrong_use():
+    jws = JsonWebSignature(algorithms=["HS256"])
+    enc_key = OctKey.import_key("0123456789abcdef", {"kid": "e1", "use": "enc"})
+    token = jws.serialize_compact(
+        {"alg": "HS256", "kid": "k1"},
+        b"hello",
+        KeySet(
+            [
+                OctKey.import_key(
+                    "secret-one", {"kid": "k1", "use": "sig", "alg": "HS256"}
+                )
+            ]
+        ),
+    )
+    with pytest.raises(KeySelectionError):
+        jws.deserialize_compact(token, KeySet([enc_key]))
+
+
+def test_json_jws_key_set_uses_one_generation():
+    jws = JsonWebSignature(algorithms=["HS256"])
+    key1, key2, key_set = _signing_keys()
+    header_obj = [
+        {"protected": {"alg": "HS256"}, "header": {"kid": "k1"}},
+        {"protected": {"alg": "HS256"}, "header": {"kid": "k2"}},
+    ]
+
+    obj = jws.serialize_json(header_obj, b"multi", key_set)
+    data = jws.deserialize_json(json.dumps(obj), key_set)
+    assert data["payload"] == b"multi"
+
+    # a snapshot keeps verifying even after the live set is rotated
+    snapshot = key_set._snapshot()
+    key_set.replace([key1])
+    data = jws.deserialize_json(json.dumps(obj), snapshot)
+    assert data["payload"] == b"multi"
+
+    # the rotated generation cannot serve the second signature anymore
+    with pytest.raises(KeySelectionError):
+        jws.deserialize_json(json.dumps(obj), key_set)
+
+
+def test_jws_key_set_resolve_consistency():
+    jws = JsonWebSignature(algorithms=["HS256"])
+    key1, _, key_set = _signing_keys()
+    header = {"alg": "HS256", "kid": "k1"}
+
+    resolved = key_set.resolve(header, "verify")
+    token = jws.serialize_compact(dict(header), b"x", key_set)
+    direct = jws.serialize_compact(dict(header), b"x", resolved)
+    assert token == direct
+    assert jws.deserialize_compact(token, key_set)["payload"] == b"x"
+
+
+def test_callable_returning_key_set():
+    jws = JsonWebSignature(algorithms=["HS256"])
+    key1 = OctKey.import_key("secret-one", {"kid": "k1", "use": "sig", "alg": "HS256"})
+    key_set = KeySet([key1])
+
+    def load_key(header, payload):
+        return key_set
+
+    token = jws.serialize_compact({"alg": "HS256", "kid": "k1"}, b"hello", load_key)
+    data = jws.deserialize_compact(token, load_key)
+    assert data["payload"] == b"hello"
