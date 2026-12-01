@@ -44,4 +44,5 @@ Follow the documentation below to find out more in detail.
     jwe
     jwk
     jwt
+    critical
     specs/index

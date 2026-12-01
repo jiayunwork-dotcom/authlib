@@ -81,6 +81,23 @@ dict of the payload::
 The returned value is a :class:`JWTClaims`, check the next section to
 validate claims value.
 
+JWT with Critical Headers
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+When a token carries a ``crit`` header parameter, pass a
+:class:`CriticalHeaderPolicy` to :meth:`JsonWebToken.decode`. The same
+policy is applied whether the token is a JWS or a JWE::
+
+    from authlib.jose import CriticalHeaderPolicy
+
+    policy = CriticalHeaderPolicy()
+    policy.register('http://example.com/ext', checker)
+    claims = jwt.decode(s, public_key, critical=policy)
+
+Tokens without a ``crit`` parameter and calls that omit ``critical`` keep
+their previous behavior. The complete guide is at
+:ref:`jose_critical_header`.
+
 JWT with limited Algorithms
 ---------------------------
 

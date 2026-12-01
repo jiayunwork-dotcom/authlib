@@ -219,3 +219,13 @@ parameter names scope, you can pass the names::
 
     private_headers = ['h1', 'h2']
     jws = JsonWebSignature(private_headers=private_headers)
+
+Critical Header (``crit``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To require that extension headers listed in ``crit`` are recognized and
+accepted before a JWS is parsed or produced, build a
+:class:`CriticalHeaderPolicy` and pass it as the optional ``critical``
+parameter of :meth:`JsonWebSignature.deserialize_compact`,
+:meth:`JsonWebSignature.deserialize_json` and the matching ``serialize_*``
+methods. See :ref:`jose_critical_header` for the full guide.

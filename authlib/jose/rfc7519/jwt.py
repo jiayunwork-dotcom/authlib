@@ -77,7 +77,15 @@ class JsonWebToken:
         else:
             return self._jws.serialize_compact(header, text, key)
 
-    def decode(self, s, key, claims_cls=None, claims_options=None, claims_params=None):
+    def decode(
+        self,
+        s,
+        key,
+        claims_cls=None,
+        claims_options=None,
+        claims_params=None,
+        critical=None,
+    ):
         """Decode the JWT with the given key. This is similar with
         :meth:`verify`, except that it will raise BadSignatureError when
         signature doesn't match.
@@ -87,6 +95,9 @@ class JsonWebToken:
         :param claims_cls: class to be used for JWT claims
         :param claims_options: `options` parameters for claims_cls
         :param claims_params: `params` parameters for claims_cls
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics of the "crit" header
+            parameter, for both JWS and JWE tokens
         :return: claims_cls instance
         :raise: BadSignatureError
         """
@@ -101,9 +112,13 @@ class JsonWebToken:
         s = to_bytes(s)
         dot_count = s.count(b".")
         if dot_count == 2:
-            data = self._jws.deserialize_compact(s, load_key, decode_payload)
+            data = self._jws.deserialize_compact(
+                s, load_key, decode_payload, critical=critical
+            )
         elif dot_count == 4:
-            data = self._jwe.deserialize_compact(s, load_key, decode_payload)
+            data = self._jwe.deserialize_compact(
+                s, load_key, decode_payload, critical=critical
+            )
         else:
             raise DecodeError("Invalid input segments length")
         return claims_cls(

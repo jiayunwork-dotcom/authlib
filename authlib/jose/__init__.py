@@ -7,7 +7,11 @@ https://tools.ietf.org/wg/jose/
 
 from authlib.deprecate import deprecate
 
+from .critical import CriticalHeaderPolicy
+from .critical import CriticalHeaderPolicyView
+from .errors import CriticalHeaderError
 from .errors import JoseError
+from .errors import KeySelectionError
 from .rfc7515 import JsonWebSignature
 from .rfc7515 import JWSAlgorithm
 from .rfc7515 import JWSHeader
@@ -74,6 +78,10 @@ jwt = JsonWebToken(
 
 __all__ = [
     "JoseError",
+    "CriticalHeaderError",
+    "KeySelectionError",
+    "CriticalHeaderPolicy",
+    "CriticalHeaderPolicyView",
     "JsonWebSignature",
     "JWSAlgorithm",
     "JWSHeader",

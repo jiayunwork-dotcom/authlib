@@ -104,3 +104,14 @@ The result of the ``deserialize_compact`` is a dict, which contains ``header``
 and ``payload``.
 
 Using **JWK** for keys? Find how to use JWK with :ref:`jwk_guide`.
+
+Critical Header (``crit``)
+--------------------------
+
+To require that extension headers listed in ``crit`` are recognized and
+accepted, build a :class:`CriticalHeaderPolicy` and pass it as the optional
+``critical`` parameter of :meth:`JsonWebEncryption.deserialize_compact`,
+:meth:`JsonWebEncryption.deserialize_json` and the matching ``serialize_*``
+methods. With a multi-recipient JSON Serialization, every recipient is
+checked against the same immutable policy view before any key unwrap is
+attempted. See :ref:`jose_critical_header` for the full guide.

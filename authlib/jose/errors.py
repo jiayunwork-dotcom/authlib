@@ -41,6 +41,20 @@ class InvalidCritHeaderParameterNameError(JoseError):
         super().__init__(description=description)
 
 
+class KeySelectionError(JoseError):
+    """Raised when a CriticalHeaderPolicy registration is invalid."""
+
+    error = "key_selection_error"
+    description = "Invalid critical header policy registration"
+
+
+class CriticalHeaderError(JoseError):
+    """Raised when a "crit" header cannot be understood or is malformed."""
+
+    error = "critical_header_error"
+    description = "The 'crit' header cannot be understood"
+
+
 class InvalidEncryptionAlgorithmForECDH1PUWithKeyWrappingError(JoseError):
     error = "invalid_encryption_algorithm_for_ECDH_1PU_with_key_wrapping"
 

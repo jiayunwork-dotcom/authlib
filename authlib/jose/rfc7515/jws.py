@@ -2,6 +2,7 @@ from authlib.common.encoding import json_b64encode
 from authlib.common.encoding import to_bytes
 from authlib.common.encoding import to_unicode
 from authlib.common.encoding import urlsafe_b64encode
+from authlib.jose.critical import CriticalHeaderPolicy
 from authlib.jose.errors import BadSignatureError
 from authlib.jose.errors import DecodeError
 from authlib.jose.errors import InvalidCritHeaderParameterNameError
@@ -49,7 +50,7 @@ class JsonWebSignature:
             raise ValueError(f"Invalid algorithm for JWS, {algorithm!r}")
         cls.ALGORITHMS_REGISTRY[algorithm.name] = algorithm
 
-    def serialize_compact(self, protected, payload, key):
+    def serialize_compact(self, protected, payload, key, critical=None):
         """Generate a JWS Compact Serialization. The JWS Compact Serialization
         represents digitally signed or MACed content as a compact, URL-safe
         string, per :rfc:`7515#section-7.1`.
@@ -63,11 +64,15 @@ class JsonWebSignature:
         :param protected: A dict of protected header
         :param payload: A bytes/string of payload
         :param key: Private key used to generate signature
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics when the header contains a
+            "crit" parameter
         :return: byte
         """
+        policy_view = _policy_view(critical)
         jws_header = JWSHeader(protected, None)
         self._validate_private_headers(protected)
-        self._validate_crit_headers(protected)
+        self._validate_crit_headers(protected, policy_view)
         algorithm, key = self._prepare_algorithm_key(protected, payload, key)
 
         protected_segment = json_b64encode(jws_header.protected)
@@ -78,7 +83,7 @@ class JsonWebSignature:
         signature = urlsafe_b64encode(algorithm.sign(signing_input, key))
         return b".".join([protected_segment, payload_segment, signature])
 
-    def deserialize_compact(self, s, key, decode=None):
+    def deserialize_compact(self, s, key, decode=None, critical=None):
         """Exact JWS Compact Serialization, and validate with the given key.
         If key is not provided, the returned dict will contain the signature,
         and signing input values. Via :rfc:`7515#section-7.1`.
@@ -86,9 +91,12 @@ class JsonWebSignature:
         :param s: text of JWS Compact Serialization
         :param key: key used to verify the signature
         :param decode: a function to decode payload data
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics of the "crit" header parameter
         :return: JWSObject
         :raise: BadSignatureError
         """
+        policy_view = _policy_view(critical)
         if len(s) > self.MAX_CONTENT_LENGTH:
             raise ValueError("Serialization is too long.")
 
@@ -100,7 +108,7 @@ class JsonWebSignature:
             raise DecodeError("Not enough segments") from exc
 
         protected = _extract_header(protected_segment)
-        self._validate_crit_headers(protected)
+        self._validate_crit_headers(protected, policy_view)
         jws_header = JWSHeader(protected, None)
 
         payload = _extract_payload(payload_segment)
@@ -114,7 +122,7 @@ class JsonWebSignature:
             return rv
         raise BadSignatureError(rv)
 
-    def serialize_json(self, header_obj, payload, key):
+    def serialize_json(self, header_obj, payload, key, critical=None):
         """Generate a JWS JSON Serialization. The JWS JSON Serialization
         represents digitally signed or MACed content as a JSON object,
         per :rfc:`7515#section-7.2`.
@@ -122,6 +130,10 @@ class JsonWebSignature:
         :param header_obj: A dict/list of header
         :param payload: A string/dict of payload
         :param key: Private key used to generate signature
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics when a header contains a
+            "crit" parameter; the same policy view is used for every
+            signature
         :return: JWSObject
 
         Example ``header_obj`` of JWS JSON Serialization::
@@ -134,6 +146,7 @@ class JsonWebSignature:
         Pass a dict to generate flattened JSON Serialization, pass a list of
         header dict to generate standard JSON Serialization.
         """
+        policy_view = _policy_view(critical)
         payload_segment = json_b64encode(payload)
 
         def _sign(jws_header):
@@ -142,7 +155,11 @@ class JsonWebSignature:
             # Reject if present in unprotected header, and validate only
             # against the protected header parameters.
             self._reject_unprotected_crit(jws_header.header)
-            self._validate_crit_headers(jws_header.protected)
+            if policy_view is not None:
+                # checkers receive the complete (merged) header
+                self._validate_crit_headers(jws_header, policy_view)
+            else:
+                self._validate_crit_headers(jws_header.protected)
             _alg, _key = self._prepare_algorithm_key(jws_header, payload, key)
 
             protected_segment = json_b64encode(jws_header.protected)
@@ -165,7 +182,7 @@ class JsonWebSignature:
         signatures = [_sign(JWSHeader.from_dict(h)) for h in header_obj]
         return {"payload": to_unicode(payload_segment), "signatures": signatures}
 
-    def deserialize_json(self, obj, key, decode=None):
+    def deserialize_json(self, obj, key, decode=None, critical=None):
         """Exact JWS JSON Serialization, and validate with the given key.
         If key is not provided, it will return a dict without signature
         verification. Header will still be validated. Via :rfc:`7515#section-7.2`.
@@ -173,9 +190,15 @@ class JsonWebSignature:
         :param obj: text of JWS JSON Serialization
         :param key: key used to verify the signature
         :param decode: a function to decode payload data
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics of the "crit" header
+            parameter; one immutable policy view is shared by every
+            signature, so registrations made mid-parse cannot mix policy
+            generations
         :return: JWSObject
         :raise: BadSignatureError
         """
+        policy_view = _policy_view(critical)
         obj = ensure_dict(obj, "JWS")
 
         payload_segment = obj.get("payload")
@@ -190,7 +213,7 @@ class JsonWebSignature:
         if "signatures" not in obj:
             # flattened JSON JWS
             jws_header, valid = self._validate_json_jws(
-                payload_segment, payload, obj, key
+                payload_segment, payload, obj, key, policy_view
             )
 
             rv = JWSObject(jws_header, payload, "flat")
@@ -207,7 +230,7 @@ class JsonWebSignature:
 
         for header_obj in obj["signatures"]:
             jws_header, valid = self._validate_json_jws(
-                payload_segment, payload, header_obj, key
+                payload_segment, payload, header_obj, key, policy_view
             )
             headers.append(jws_header)
             if not valid:
@@ -218,7 +241,7 @@ class JsonWebSignature:
             return rv
         raise BadSignatureError(rv)
 
-    def serialize(self, header, payload, key):
+    def serialize(self, header, payload, key, critical=None):
         """Generate a JWS Serialization. It will automatically generate a
         Compact or JSON Serialization depending on the given header. If a
         header is in a JSON header format, it will call
@@ -228,21 +251,23 @@ class JsonWebSignature:
         :param header: A dict/list of header
         :param payload: A string/dict of payload
         :param key: Private key used to generate signature
+        :param critical: optional :class:`CriticalHeaderPolicy`
         :return: byte/dict
         """
         if isinstance(header, (list, tuple)):
-            return self.serialize_json(header, payload, key)
+            return self.serialize_json(header, payload, key, critical)
         if "protected" in header:
-            return self.serialize_json(header, payload, key)
-        return self.serialize_compact(header, payload, key)
+            return self.serialize_json(header, payload, key, critical)
+        return self.serialize_compact(header, payload, key, critical)
 
-    def deserialize(self, s, key, decode=None):
+    def deserialize(self, s, key, decode=None, critical=None):
         """Deserialize JWS Serialization, both compact and JSON format.
         It will automatically deserialize depending on the given JWS.
 
         :param s: text of JWS Compact/JSON Serialization
         :param key: key used to verify the signature
         :param decode: a function to decode payload data
+        :param critical: optional :class:`CriticalHeaderPolicy`
         :return: dict
         :raise: BadSignatureError
 
@@ -250,12 +275,12 @@ class JsonWebSignature:
         without verification.
         """
         if isinstance(s, dict):
-            return self.deserialize_json(s, key, decode)
+            return self.deserialize_json(s, key, decode, critical)
 
         s = to_bytes(s)
         if s.startswith(b"{") and s.endswith(b"}"):
-            return self.deserialize_json(s, key, decode)
-        return self.deserialize_compact(s, key, decode)
+            return self.deserialize_json(s, key, decode, critical)
+        return self.deserialize_compact(s, key, decode, critical)
 
     def _prepare_algorithm_key(self, header, payload, key):
         if "alg" not in header:
@@ -293,7 +318,13 @@ class JsonWebSignature:
         if unprotected_header and "crit" in unprotected_header:
             raise InvalidHeaderParameterNameError("crit")
 
-    def _validate_crit_headers(self, header):
+    def _validate_crit_headers(self, header, policy_view=None):
+        if policy_view is not None:
+            # A CriticalHeaderPolicy was supplied: it takes charge of all
+            # "crit" must-understand semantics, including shape validation.
+            policy_view.check(header)
+            return
+
         if "crit" in header:
             crit_headers = header["crit"]
             # Type enforcement for robustness and predictable errors
@@ -310,7 +341,9 @@ class JsonWebSignature:
                 elif k not in header:
                     raise InvalidCritHeaderParameterNameError(k)
 
-    def _validate_json_jws(self, payload_segment, payload, header_obj, key):
+    def _validate_json_jws(
+        self, payload_segment, payload, header_obj, key, policy_view=None
+    ):
         protected_segment = header_obj.get("protected")
         if not protected_segment:
             raise DecodeError('Missing "protected" value')
@@ -328,11 +361,15 @@ class JsonWebSignature:
         # the unprotected header object, reject the JWS.
         self._reject_unprotected_crit(header)
 
-        # Enforce must-understand semantics for names listed in protected
-        # 'crit'. This will also ensure each listed name is present in the
-        # protected header.
-        self._validate_crit_headers(protected)
         jws_header = JWSHeader(protected, header)
+        if policy_view is not None:
+            # checkers receive the complete (merged) header
+            self._validate_crit_headers(jws_header, policy_view)
+        else:
+            # Enforce must-understand semantics for names listed in protected
+            # 'crit'. This will also ensure each listed name is present in the
+            # protected header.
+            self._validate_crit_headers(protected)
         algorithm, key = self._prepare_algorithm_key(jws_header, payload, key)
         signing_input = b".".join([protected_segment, payload_segment])
         signature = _extract_signature(to_bytes(signature_segment))
@@ -351,3 +388,16 @@ def _extract_signature(signature_segment):
 
 def _extract_payload(payload_segment):
     return extract_segment(payload_segment, DecodeError, "payload")
+
+
+def _policy_view(critical):
+    """Capture an immutable policy view for one parse/serialization call.
+
+    Returns ``None`` when no policy was supplied, preserving the historical
+    behavior for callers that do not use the critical header policy.
+    """
+    if critical is None:
+        return None
+    if not isinstance(critical, CriticalHeaderPolicy):
+        raise TypeError("critical must be a CriticalHeaderPolicy instance or None")
+    return critical.view()

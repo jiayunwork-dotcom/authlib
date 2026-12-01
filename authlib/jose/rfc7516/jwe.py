@@ -5,6 +5,7 @@ from authlib.common.encoding import json_b64encode
 from authlib.common.encoding import to_bytes
 from authlib.common.encoding import to_unicode
 from authlib.common.encoding import urlsafe_b64encode
+from authlib.jose.critical import CriticalHeaderPolicy
 from authlib.jose.errors import DecodeError
 from authlib.jose.errors import InvalidAlgorithmForMultipleRecipientsMode
 from authlib.jose.errors import InvalidHeaderParameterNameError
@@ -66,7 +67,9 @@ class JsonWebEncryption:
         elif algorithm.algorithm_location == "zip":
             cls.ZIP_REGISTRY[algorithm.name] = algorithm
 
-    def serialize_compact(self, protected, payload, key, sender_key=None):
+    def serialize_compact(
+        self, protected, payload, key, sender_key=None, critical=None
+    ):
         """Generate a JWE Compact Serialization.
 
         The JWE Compact Serialization represents encrypted content as a compact,
@@ -87,8 +90,13 @@ class JsonWebEncryption:
         :param key: Public key used to encrypt payload
         :param sender_key: Sender's private key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics when the header contains a
+            "crit" parameter
         :return: JWE compact serialization as bytes
         """
+        policy_view = _policy_view(critical)
+
         # step 1: Prepare algorithms & key
         alg = self.get_header_alg(protected)
         enc = self.get_header_enc(protected)
@@ -96,6 +104,8 @@ class JsonWebEncryption:
 
         self._validate_sender_key(sender_key, alg)
         self._validate_private_headers(protected, alg)
+        if policy_view is not None:
+            policy_view.check(protected)
 
         key = prepare_key(alg, protected, key)
         if sender_key is not None:
@@ -172,7 +182,7 @@ class JsonWebEncryption:
             ]
         )
 
-    def serialize_json(self, header_obj, payload, keys, sender_key=None):  # noqa: C901
+    def serialize_json(self, header_obj, payload, keys, sender_key=None, critical=None):  # noqa: C901
         """Generate a JWE JSON Serialization (in fully general syntax).
 
         The JWE JSON Serialization represents encrypted content as a JSON
@@ -249,6 +259,10 @@ class JsonWebEncryption:
         :param keys: Public keys (or a single public key) used to encrypt payload
         :param sender_key: Sender's private key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics when a header contains a
+            "crit" parameter; the same policy view is used for every
+            recipient
         :return: JWE JSON serialization (in fully general syntax) as dict
 
         Example of `header_obj`::
@@ -274,6 +288,7 @@ class JsonWebEncryption:
         if not keys:
             raise ValueError("No keys have been provided")
 
+        policy_view = _policy_view(critical)
         header_obj = deepcopy(header_obj)
 
         shared_header = JWESharedHeader.from_dict(header_obj)
@@ -303,6 +318,18 @@ class JsonWebEncryption:
         self._validate_private_headers(shared_header, alg)
         for recipient in recipients:
             self._validate_private_headers(recipient["header"], alg)
+
+        if policy_view is not None:
+            # "crit" lives in the protected header; each name it lists must be
+            # understood against the complete header of every recipient.
+            for recipient in recipients:
+                policy_view.check(
+                    JWEHeader(
+                        shared_header.protected,
+                        shared_header.unprotected,
+                        recipient["header"],
+                    )
+                )
 
         for i in range(len(keys)):
             keys[i] = prepare_key(alg, recipients[i]["header"], keys[i])
@@ -426,7 +453,7 @@ class JsonWebEncryption:
 
         return obj
 
-    def serialize(self, header, payload, key, sender_key=None):
+    def serialize(self, header, payload, key, sender_key=None, critical=None):
         """Generate a JWE Serialization.
 
         It will automatically generate a compact or JSON serialization depending
@@ -439,15 +466,16 @@ class JsonWebEncryption:
         :param key: Public key(s) used to encrypt payload
         :param sender_key: Sender's private key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy`
         :return: JWE compact serialization as bytes or
             JWE JSON serialization as dict
         """
         if "protected" in header or "unprotected" in header or "recipients" in header:
-            return self.serialize_json(header, payload, key, sender_key)
+            return self.serialize_json(header, payload, key, sender_key, critical)
 
-        return self.serialize_compact(header, payload, key, sender_key)
+        return self.serialize_compact(header, payload, key, sender_key, critical)
 
-    def deserialize_compact(self, s, key, decode=None, sender_key=None):
+    def deserialize_compact(self, s, key, decode=None, sender_key=None, critical=None):
         """Extract JWE Compact Serialization.
 
         :param s: JWE Compact Serialization as bytes
@@ -456,9 +484,12 @@ class JsonWebEncryption:
         :param decode: Function to decode payload data
         :param sender_key: Sender's public key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics of the "crit" header parameter
         :return: dict with `header` and `payload` keys where `header` value is
             a dict containing protected header fields
         """
+        policy_view = _policy_view(critical)
         try:
             s = to_bytes(s)
             protected_s, ek_s, iv_s, ciphertext_s, tag_s = s.rsplit(b".")
@@ -477,6 +508,8 @@ class JsonWebEncryption:
 
         self._validate_sender_key(sender_key, alg)
         self._validate_private_headers(protected, alg)
+        if policy_view is not None:
+            policy_view.check(protected)
 
         if isinstance(key, tuple) and len(key) == 2:
             # Ignore separately provided kid, extract essentially key only
@@ -513,7 +546,7 @@ class JsonWebEncryption:
             payload = decode(payload)
         return {"header": protected, "payload": payload}
 
-    def deserialize_json(self, obj, key, decode=None, sender_key=None):  # noqa: C901
+    def deserialize_json(self, obj, key, decode=None, sender_key=None, critical=None):  # noqa: C901
         """Extract JWE JSON Serialization.
 
         :param obj: JWE JSON Serialization as dict or str
@@ -522,12 +555,18 @@ class JsonWebEncryption:
         :param decode: Function to decode payload data
         :param sender_key: Sender's public key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy` used to
+            enforce must-understand semantics of the "crit" header
+            parameter; one immutable policy view is shared by every
+            recipient, so registrations made mid-parse cannot mix policy
+            generations
         :return: dict with `header` and `payload` keys where `header` value is
             a dict containing `protected`, `unprotected`, `recipients` and/or
             `aad` keys
         :raise ValueError: if there are more than :attr:`MAX_RECIPIENTS`
             recipients
         """
+        policy_view = _policy_view(critical)
         obj = ensure_dict(obj, "JWE")
         obj = deepcopy(obj)
 
@@ -572,6 +611,15 @@ class JsonWebEncryption:
         self._validate_private_headers(shared_header, alg)
         for recipient in recipients:
             self._validate_private_headers(recipient["header"], alg)
+
+        if policy_view is not None:
+            # Validate every recipient against the same immutable view before
+            # attempting any key unwrap, so a rejected "crit" entry fails the
+            # whole JWE instead of silently selecting another recipient.
+            for recipient in recipients:
+                policy_view.check(
+                    JWEHeader(protected, unprotected, recipient["header"])
+                )
 
         kid = None
         if isinstance(key, tuple) and len(key) == 2:
@@ -667,7 +715,7 @@ class JsonWebEncryption:
 
         return {"header": header, "payload": payload}
 
-    def deserialize(self, obj, key, decode=None, sender_key=None):
+    def deserialize(self, obj, key, decode=None, sender_key=None, critical=None):
         """Extract a JWE Serialization.
 
         It supports both compact and JSON serialization.
@@ -679,16 +727,17 @@ class JsonWebEncryption:
         :param decode: Function to decode payload data
         :param sender_key: Sender's public key in case
             JWEAlgorithmWithTagAwareKeyAgreement is used
+        :param critical: optional :class:`CriticalHeaderPolicy`
         :return: dict with `header` and `payload` keys
         """
         if isinstance(obj, dict):
-            return self.deserialize_json(obj, key, decode, sender_key)
+            return self.deserialize_json(obj, key, decode, sender_key, critical)
 
         obj = to_bytes(obj)
         if obj.startswith(b"{") and obj.endswith(b"}"):
-            return self.deserialize_json(obj, key, decode, sender_key)
+            return self.deserialize_json(obj, key, decode, sender_key, critical)
 
-        return self.deserialize_compact(obj, key, decode, sender_key)
+        return self.deserialize_compact(obj, key, decode, sender_key, critical)
 
     @staticmethod
     def parse_json(obj):
@@ -771,3 +820,16 @@ def prepare_key(alg, header, key):
     if callable(key):
         key = key(header, None)
     return alg.prepare_key(key)
+
+
+def _policy_view(critical):
+    """Capture an immutable policy view for one parse/serialization call.
+
+    Returns ``None`` when no policy was supplied, preserving the historical
+    behavior for callers that do not use the critical header policy.
+    """
+    if critical is None:
+        return None
+    if not isinstance(critical, CriticalHeaderPolicy):
+        raise TypeError("critical must be a CriticalHeaderPolicy instance or None")
+    return critical.view()
