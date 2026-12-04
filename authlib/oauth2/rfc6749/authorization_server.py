@@ -269,6 +269,10 @@ class AuthorizationServer(Hookable):
         try:
             request.user = end_user
 
+            # Extensions (e.g. RFC 9126 PAR) may replace the request payload
+            # with parameters fixed at an earlier step.
+            self.execute_hook("before_get_consent_grant", request)
+
             grant = self.get_authorization_grant(request)
             grant.validate_no_multiple_request_parameter(request)
             grant.validate_consent_request()
@@ -358,7 +362,6 @@ class AuthorizationServer(Hookable):
             except OAuth2Error as error:
                 return self.handle_error_response(request, error)
 
-    @hooked
     def create_authorization_response(self, request=None, grant_user=None, grant=None):
         """Validate authorization request and create authorization response.
 
@@ -378,15 +381,45 @@ class AuthorizationServer(Hookable):
                 error.state = request.payload.state
                 return self.handle_error_response(request, error)
 
+        response = None
+        decision_request = grant.request
         try:
-            redirect_uri = grant.validate_authorization_request()
-            args = grant.create_authorization_response(redirect_uri, grant_user)
-            response = self.handle_response(*args)
-        except OAuth2Error as error:
-            error.state = request.payload.state
-            response = self.handle_error_response(request, error)
+            # Extensions may exclusively claim resources tied to the request,
+            # e.g. a RFC 9126 PAR reference. Failures here are regular OAuth2
+            # errors and are rendered like any other authorization error.
+            self.execute_hook(
+                "before_create_authorization_response", request, grant_user, grant
+            )
+            try:
+                redirect_uri = grant.validate_authorization_request()
+                args = grant.create_authorization_response(redirect_uri, grant_user)
+                response = self.handle_response(*args)
+            except OAuth2Error as error:
+                error.state = decision_request.payload.state
+                response = self.handle_error_response(decision_request, error)
+            # A rendered response means the decision (grant or denial) is
+            # finished and may consume its resources.
+            self.execute_hook(
+                "after_authorization_decision",
+                decision_request,
+                grant_user,
+                grant,
+                response,
+            )
+        except Exception:
+            # The decision could not be completed. Let extensions roll back
+            # their exclusive claim before propagating the original error.
+            self.execute_hook(
+                "after_authorization_decision_error",
+                decision_request,
+                grant_user,
+                grant,
+                None,
+            )
+            raise
 
         grant.execute_hook("after_authorization_response", response)
+        self.execute_hook("after_create_authorization_response", response)
         return response
 
     def create_token_response(self, request=None):

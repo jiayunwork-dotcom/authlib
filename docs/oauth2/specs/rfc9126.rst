@@ -1,0 +1,117 @@
+.. _specs/rfc9126:
+
+RFC9126: OAuth 2.0 Pushed Authorization Requests (PAR)
+=======================================================
+
+This section contains the generic implementation of :rfc:`RFC9126 <9126>`.
+
+Pushed Authorization Requests let the client send the authorization request
+parameters directly to the authorization server instead of through the
+resource owner's browser. The server validates the request once and returns
+an opaque ``request_uri`` reference; the browser only carries this reference
+and the ``client_id`` to the authorization endpoint:
+
+.. mermaid::
+
+    sequenceDiagram
+        autonumber
+        participant Client
+        box rgba(80, 120, 220, 0.12) PushedAuthorizationRequests
+            participant AS as Authorization Server
+        end
+        participant User as User's browser<br/>(User Agent)
+
+        Client->>AS: POST /par (client_secret_basic, authorization parameters)
+        AS-->>Client: 201 { request_uri, expires_in }
+        Client-->>User: 302 Found → /authorize?client_id&request_uri
+        User->>AS: GET /authorize (client_id, request_uri)
+        Note over User,AS: The user logs in and approves
+        AS-->>User: 302 Found → redirect_uri?code=…
+
+1. The client authenticates with ``client_secret_basic`` and pushes the
+   authorization request, including PKCE parameters, to the PAR endpoint.
+2. The server validates the pushed request with the registered authorization
+   code grant. Signed request object validation (RFC 9101), when enabled,
+   runs at this step as well.
+3. The server stores the validated parameters and returns
+   ``201 Created`` with a ``request_uri`` starting with
+   ``urn:ietf:params:oauth:request_uri:`` and its ``expires_in`` lifetime. The
+   pushed parameters are never included in the response.
+4. The browser opens the authorization endpoint with only ``client_id`` and
+   ``request_uri``. Any other OAuth parameter, or a repeated parameter,
+   results in ``invalid_request_uri``.
+5. The server restores the frozen client, redirect URI, scope, state and PKCE
+   parameters. Viewing the consent page does not consume the reference.
+6. Granting or denying consumes the reference. A decision exclusively claims
+   the reference: concurrent decisions receive ``invalid_request_uri``, while
+   other references remain usable.
+
+Registration
+------------
+
+Register the extension on the authorization server and expose the endpoint::
+
+    from authlib.oauth2.rfc9126 import PushedAuthorizationRequests
+
+    authorization_server.register_grant(
+        AuthorizationCodeGrant, [CodeChallenge(required=True)]
+    )
+    authorization_server.register_extension(PushedAuthorizationRequests(ttl=90))
+
+    @app.route("/par", methods=["POST"])
+    def par():
+        return authorization_server.create_endpoint_response(
+            "pushed_authorization"
+        )
+
+The client then pushes its request::
+
+    POST /par HTTP/1.1
+    Host: server.example.com
+    Authorization: Basic czZCaGRSa3F0MzpnWDFmQmF0M2JW
+    Content-Type: application/x-www-form-urlencoded
+
+    response_type=code&client_id=s6BhdRkqt3
+    &redirect_uri=https%3A%2F%2Fclient.example.com%2Fcb
+    &state=af0ifjsldkj&code_challenge=…&code_challenge_method=S256
+
+And the browser is redirected to the authorization endpoint with only the
+reference::
+
+    GET /authorize?client_id=s6BhdRkqt3
+        &request_uri=urn%3Aietf%3Aparams%3Aoauth%3Arequest_uri%3Adb8...
+
+Reference lifecycle
+-------------------
+
+References are kept in an in-process registry. This is intentional: a
+reference is single use and an authorization decision must exclusively claim
+it, which cannot be coordinated across processes without an application
+defined distributed store. Run one worker process, or provide a custom
+extension backed by a shared store with the same claim/consume semantics.
+
+* ``ttl`` is a positive integer number of seconds and ``clock`` is a
+  zero-argument callable returning the current time in seconds; the system
+  clock is used by default. Misconfiguration raises ``ValueError``.
+* Unknown, expired, already consumed references, references issued to another
+  client, and consent requests with repeated or extra OAuth parameters all
+  return ``invalid_request_uri``.
+* A decision starting while the clock is at or after ``issued_at + ttl`` is
+  rejected; once claimed, the decision may finish even if the TTL elapses
+  while the authorization code is being stored.
+* If the storage callback raises before it commits, the error propagates
+  unchanged and the reference is released, so another decision can use it
+  while still valid.
+
+API Reference
+-------------
+
+.. module:: authlib.oauth2.rfc9126
+
+.. autoclass:: PushedAuthorizationRequests
+    :member-order: bysource
+    :members:
+
+.. autoclass:: PushedRequestRegistry
+    :member-order: bysource
+    :members:

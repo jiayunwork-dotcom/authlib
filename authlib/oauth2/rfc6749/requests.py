@@ -91,6 +91,9 @@ class OAuth2Request(OAuth2Payload):
         self.refresh_token = None
         self.credential = None
         self._scope = None
+        #: Set by the RFC 9126 PAR extension when the request reuses a pushed
+        #: authorization request reference.
+        self.pushed_authorization_request = None
 
     @property
     def args(self):

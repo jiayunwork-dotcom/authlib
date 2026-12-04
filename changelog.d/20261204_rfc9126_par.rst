@@ -1,0 +1,19 @@
+Added
+~~~~~
+
+- ``authlib.oauth2.rfc9126`` now ships ``PushedAuthorizationRequests``, an
+  authorization server extension for OAuth 2.0 Pushed Authorization Requests
+  (:rfc:`9126`). Register it with
+  ``server.register_extension(PushedAuthorizationRequests(ttl=90, clock=None))``
+  and expose the ``pushed_authorization`` endpoint. The endpoint authenticates
+  the client with ``client_secret_basic``, validates the authorization code
+  request (including PKCE and enabled signed request object validation) and
+  returns ``201`` with a ``request_uri`` reference and ``expires_in``. The
+  consent endpoint then only accepts ``client_id`` and the reference; pushed
+  parameters are frozen and never exposed. Unknown, expired, consumed,
+  mismatched, duplicate or otherwise invalid references return
+  ``invalid_request_uri``. A grant or denial exclusively claims the reference
+  until it is consumed; a storage failure before commit releases it so the
+  decision can be retried while the reference is still valid. References are
+  stored in process and the extension is therefore limited to a single
+  process.

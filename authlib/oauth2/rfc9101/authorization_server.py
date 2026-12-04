@@ -90,6 +90,17 @@ class JWTAuthenticationRequest:
     def parse_authorization_request(
         self, authorization_server: AuthorizationServer, request: OAuth2Request
     ):
+        # RFC 9126 Pushed Authorization Requests are validated once when they
+        # are pushed and replayed by reference; the server's PAR extension
+        # already restored the frozen parameters, so JAR retrieval and
+        # validation must not run again.
+        if getattr(request, "pushed_authorization_request", None) is not None:
+            return
+
+        request_uri = request.payload.data.get("request_uri")
+        if request_uri and request_uri.startswith("urn:ietf:params:oauth:request_uri:"):
+            return
+
         client_id = request.payload.client_id
         if client_id is None:
             raise InvalidClientError(
