@@ -9,6 +9,12 @@ from ..base_client import InvalidTokenError
 from ..base_client import MissingTokenError
 from ..base_client import OAuthError
 from ..base_client import UnsupportedTokenTypeError
+from ..base_client.origin_guard import CHAIN_ATTR
+from ..base_client.origin_guard import RESOURCE
+from ..base_client.origin_guard import TOKEN
+from ..base_client.origin_guard import OriginGuard
+from ..base_client.origin_guard import chain_context
+from ..base_client.origin_guard import stamp_chain
 from .utils import update_session_configure
 
 __all__ = ["OAuth2Session", "OAuth2Auth"]
@@ -70,6 +76,17 @@ class OAuth2Session(OAuth2Client, Session):
         authentication token, that the token is considered expired and will
         be refreshed.
     :param default_timeout: If settled, every requests will have a default timeout.
+    :param credential_origins: Optional dict with exactly the ``resource``
+        and ``token`` keys, each mapping to a list of allowed HTTPS origins
+        written as ``https://host[:port]`` (ASCII host, case-insensitive,
+        omitted port defaults to ``443``).  The ``resource`` list bounds the
+        origins that may receive the bearer token (including every redirect
+        hop); the ``token`` list bounds ``fetch_token``/``refresh_token``
+        requests, whose redirects stay pinned to the first origin.  An empty
+        list rejects every request of that kind.  ``None`` (the default)
+        keeps the historical behaviour.  The dict and lists are copied, so
+        later mutations do not affect the session.  Disabled for calls that
+        pass ``withhold_token=True`` or an explicit ``auth``.
     """
 
     client_auth_class = OAuth2ClientAuth
@@ -102,8 +119,14 @@ class OAuth2Session(OAuth2Client, Session):
         update_token=None,
         leeway=60,
         default_timeout=None,
+        credential_origins=None,
         **kwargs,
     ):
+        self._origin_guard = OriginGuard(credential_origins)
+        #: Defensive copy of the validated ``credential_origins`` config,
+        #: or ``None`` when the origin restriction feature is disabled.
+        self.credential_origins = self._origin_guard.raw
+
         Session.__init__(self)
         self.default_timeout = default_timeout
         update_session_configure(self, kwargs)
@@ -129,10 +152,111 @@ class OAuth2Session(OAuth2Client, Session):
         """Alias for fetch_token."""
         return self.fetch_token(url, **kwargs)
 
+    def fetch_token(
+        self,
+        url=None,
+        body="",
+        method="POST",
+        headers=None,
+        auth=None,
+        grant_type=None,
+        state=None,
+        **kwargs,
+    ):
+        """Fetch an access token, enforcing the ``token`` origin list."""
+        guard = self._origin_guard
+        if not guard.enabled:
+            return super().fetch_token(
+                url,
+                body=body,
+                method=method,
+                headers=headers,
+                auth=auth,
+                grant_type=grant_type,
+                state=state,
+                **kwargs,
+            )
+
+        chain = guard.make_chain(TOKEN)
+        with chain_context(chain):
+            return super().fetch_token(
+                url,
+                body=body,
+                method=method,
+                headers=headers,
+                auth=auth,
+                grant_type=grant_type,
+                state=state,
+                **kwargs,
+            )
+
+    def refresh_token(
+        self, url=None, refresh_token=None, body="", auth=None, headers=None, **kwargs
+    ):
+        """Refresh an access token, enforcing the ``token`` origin list."""
+        guard = self._origin_guard
+        if not guard.enabled:
+            return super().refresh_token(
+                url,
+                refresh_token=refresh_token,
+                body=body,
+                auth=auth,
+                headers=headers,
+                **kwargs,
+            )
+
+        chain = guard.make_chain(TOKEN)
+        with chain_context(chain):
+            return super().refresh_token(
+                url,
+                refresh_token=refresh_token,
+                body=body,
+                auth=auth,
+                headers=headers,
+                **kwargs,
+            )
+
+    def send(self, request, **kwargs):
+        """Send a prepared request, checking every hop against its chain."""
+        guard = self._origin_guard
+        chain = guard.resolve_chain(request) if guard.enabled else None
+        if chain is None:
+            return super().send(request, **kwargs)
+
+        # Check the request before it reaches the adapter.  Activating the
+        # chain here also covers redirect hops dispatched recursively by
+        # ``Session.send`` and a manual ``session.send(response.next)``.
+        chain.check(request.url)
+        stamp_chain(request, chain)
+        with chain_context(chain):
+            response = super().send(request, **kwargs)
+
+        # Let a later ``session.send(response.next)`` reuse the chain that
+        # produced the redirect request instead of guessing a new one.
+        next_request = getattr(response, "_next", None)
+        if next_request is not None and getattr(next_request, CHAIN_ATTR, None) is None:
+            stamp_chain(next_request, chain)
+        return response
+
     def request(self, method, url, withhold_token=False, auth=None, **kwargs):
         """Send request with auto refresh token feature (if available)."""
         if self.default_timeout:
             kwargs.setdefault("timeout", self.default_timeout)
+
+        guard = self._origin_guard
+        guarded = guard.enabled and not withhold_token and auth is None
+
+        if guarded:
+            # The first resource address is validated before the token is
+            # inspected or refreshed, so an untrusted origin never triggers
+            # a token request.
+            chain = guard.make_chain(RESOURCE)
+            chain.check(url)
+            with chain_context(chain):
+                if not self.token:
+                    raise MissingTokenError()
+                return super().request(method, url, auth=self.token_auth, **kwargs)
+
         if not withhold_token and auth is None:
             if not self.token:
                 raise MissingTokenError()

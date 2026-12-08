@@ -261,6 +261,184 @@ ourselves::
     >>> resp = client.get(account_url)
 
 
+.. _credential_origins:
+
+Restrict Credential Destinations with ``credential_origins``
+------------------------------------------------------------
+
+When a client talks to several services and follows redirects, you may want to
+decide in advance **which origins are allowed to receive the credentials**.
+All three OAuth 2.0 HTTP clients accept a ``credential_origins`` constructor
+argument:
+
+- :class:`~requests_client.OAuth2Session`
+- :class:`~httpx_client.OAuth2Client`
+- :class:`~httpx_client.AsyncOAuth2Client`
+
+Pass ``None`` (the default) to keep the historical, unrestricted behaviour, or
+pass a dict with **exactly** the two keys ``resource`` and ``token``, each
+mapping to a list of HTTPS origins::
+
+    credential_origins = {
+        # Origins that may receive the bearer access token.
+        "resource": ["https://api.example.com", "https://cdn.example.org:8443"],
+        # Origins that may receive token-endpoint credentials
+        # (client authentication and refresh tokens).
+        "token": ["https://auth.example.com"],
+    }
+
+An origin is written as ``https://host[:port]``: the host is an ASCII domain
+name, host comparison is case-insensitive, and an omitted port is compared as
+``443``. Thus ``https://api.example.com`` and ``https://API.Example.com:443``
+describe the same origin. A configuration that is not a dict with exactly
+those two list values, or an origin that is not a valid HTTPS origin, raises
+``ValueError`` while the client is being constructed. An empty list (for
+example ``"resource": []``) rejects every request of that kind. The dict and
+lists are copied when the client is built, so mutating the objects you passed
+afterwards has no effect on the client.
+
+What is checked
+~~~~~~~~~~~~~~~
+
+``resource`` list
+    When a call uses the client's built-in bearer authentication (the usual
+    ``client.get(...)`` / ``client.request(...)`` / ``client.stream(...)``
+    calls), the **first resource address is checked before the token is
+    inspected or automatically refreshed**. The same list is then checked
+    again before every redirect hop. It does not matter whether the bearer
+    token is sent in the ``Authorization`` header, the query string
+    (``token_placement="uri"``) or the form body
+    (``token_placement="body"``); only the request origin is evaluated.
+
+    If you take a redirect request from a response -- ``response.next`` for
+    Requests or ``response.next_request`` for HTTPX2 -- and hand it back to
+    the **same** client with ``client.send(...)``, it is checked against the
+    chain that produced it. Several chains running interleaved (for example
+    concurrent ``AsyncOAuth2Client`` requests) never share or reuse each
+    other's checks.
+
+``token`` list
+    :meth:`~requests_client.OAuth2Session.fetch_token` and
+    :meth:`~requests_client.OAuth2Session.refresh_token` (including the
+    automatic refresh triggered by an expired resource token) check the
+    ``token`` list against the address that is actually sent. A
+    ``refresh_token_request`` compliance hook may rewrite the URL; the rewritten
+    address is the one that is checked. Once the first token hop has been
+    accepted, every later redirect hop of that token chain must stay on that
+    exact origin -- even if another origin is also present in the ``token``
+    list. This pins token-endpoint credentials to the first endpoint they
+    were sent to.
+
+    The token endpoint configured with ``token_endpoint=...`` (used for
+    automatic refresh) therefore has to be listed under ``token``.
+
+Failure mode
+~~~~~~~~~~~~
+
+An address that carries user information (``https://user:pass@host/``), uses a
+non-HTTPS scheme, or whose origin is not in the relevant allowlist raises the
+client's :class:`~base_client.OAuthError` with ``error="untrusted_origin"``
+**before the request is handed to the transport**::
+
+    from authlib.integrations.requests_client import OAuthError
+
+    try:
+        session.get("https://other.example.com/user")
+    except OAuthError as exc:
+        if exc.error == "untrusted_origin":
+            # The request never reached the network.
+            ...
+
+Approved redirects keep the underlying library's native behaviour for the
+HTTP method, request body and streaming response; this feature only adds the
+origin checks.
+
+Calls that explicitly pass ``withhold_token=True`` (so no bearer token is
+attached) or supply their own ``auth=...`` keep the previous behaviour and are
+not bound by the ``resource`` list.
+
+Examples
+~~~~~~~~
+
+Requests::
+
+    from authlib.integrations.requests_client import OAuth2Session
+
+    session = OAuth2Session(
+        "your-client-id",
+        "your-client-secret",
+        token=token,
+        credential_origins={
+            "resource": ["https://api.example.com"],
+            "token": ["https://auth.example.com"],
+        },
+    )
+
+    # The initial URL and every redirect hop must stay on the resource list.
+    resp = session.get("https://api.example.com/user")
+
+    # Manually following a redirect is checked as well:
+    redirected = session.get(
+        "https://api.example.com/start", allow_redirects=False
+    )
+    if redirected.next is not None:
+        session.send(redirected.next)
+
+HTTPX2 (synchronous)::
+
+    from authlib.integrations.httpx_client import OAuth2Client
+
+    client = OAuth2Client(
+        "your-client-id",
+        "your-client-secret",
+        token=token,
+        credential_origins={
+            "resource": ["https://api.example.com"],
+            "token": ["https://auth.example.com"],
+        },
+        follow_redirects=True,  # HTTPX2 does not follow redirects by default
+    )
+
+    resp = client.get("https://api.example.com/user")
+
+    with client.stream("GET", "https://api.example.com/events") as stream:
+        for line in stream.iter_lines():
+            ...
+
+    # Or follow a pending redirect explicitly:
+    response = client.get("https://api.example.com/start")
+    if response.next_request is not None:
+        client.send(response.next_request)
+
+HTTPX2 (asynchronous)::
+
+    from authlib.integrations.httpx_client import AsyncOAuth2Client
+
+    async with AsyncOAuth2Client(
+        "your-client-id",
+        "your-client-secret",
+        token=token,
+        credential_origins={
+            "resource": ["https://api.example.com"],
+            "token": ["https://auth.example.com"],
+        },
+        follow_redirects=True,
+    ) as client:
+        resp = await client.get("https://api.example.com/user")
+
+        async with client.stream(
+            "GET", "https://api.example.com/events"
+        ) as stream:
+            async for line in stream.aiter_lines():
+                ...
+
+        # fetch_token / refresh_token are checked against the token list.
+        new_token = await client.fetch_token(
+            "https://auth.example.com/oauth/token",
+            grant_type="client_credentials",
+        )
+
+
 Refresh & Auto Update Token
 ---------------------------
 

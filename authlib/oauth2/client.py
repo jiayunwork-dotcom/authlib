@@ -530,7 +530,10 @@ class OAuth2Client:
         )
 
     def __del__(self):
-        del self.session
+        # Construction can fail before ``session`` is assigned (e.g. invalid
+        # constructor configuration), in which case there is nothing to drop.
+        if hasattr(self, "session"):
+            del self.session
 
 
 def _guess_grant_type(kwargs):

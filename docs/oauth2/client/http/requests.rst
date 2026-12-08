@@ -84,6 +84,28 @@ Here is how to use it in requests::
     requests.get(url, auth=auth)
 
 
+Restrict Credential Origins
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pass ``credential_origins`` to :class:`OAuth2Session` to allow the bearer token
+only on the listed ``resource`` origins and token-endpoint credentials only on
+the listed ``token`` origins. Every redirect hop (and a ``response.next``
+re-sent with ``session.send``) is checked, and violations raise
+``OAuthError(error="untrusted_origin")`` before the request is sent::
+
+    session = OAuth2Session(
+        'your-client-id', 'your-client-secret', token=token,
+        credential_origins={
+            'resource': ['https://api.example.com'],
+            'token': ['https://auth.example.com'],
+        },
+    )
+    session.get('https://api.example.com/user')
+
+See :ref:`credential_origins` for the full configuration rules, redirect
+pinning and the HTTPX2 / async examples.
+
+
 Requests OpenID Connect
 -----------------------
 

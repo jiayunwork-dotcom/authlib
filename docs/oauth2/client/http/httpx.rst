@@ -118,6 +118,35 @@ the ``update_token`` can either be sync and async. For instance::
 Then pass this ``update_token`` into ``AsyncOAuth2Client``.
 
 
+Restrict Credential Origins
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both :class:`OAuth2Client` and :class:`AsyncOAuth2Client` accept a
+``credential_origins`` argument that separates the origins allowed to receive
+the bearer token (``resource``) from the origins allowed to receive
+token-endpoint credentials (``token``)::
+
+    client = OAuth2Client(
+        'your-client-id', 'your-client-secret', token=token,
+        credential_origins={
+            'resource': ['https://api.example.com'],
+            'token': ['https://auth.example.com'],
+        },
+        follow_redirects=True,
+    )
+    resp = client.get('https://api.example.com/user')
+
+The first resource URL is checked before automatic token refresh, and every
+redirect hop -- including a ``response.next_request`` later passed to
+``client.send`` -- is checked against the ``resource`` list. ``fetch_token``
+and ``refresh_token`` are checked against the ``token`` list, and their
+redirects stay pinned to the first token origin. A disallowed address (for
+example a non-HTTPS URL or a URL with user information) raises
+``OAuthError`` with ``error="untrusted_origin"`` before reaching the
+transport. The same configuration works with ``AsyncOAuth2Client`` using
+``await``. See :ref:`credential_origins` for the complete guide.
+
+
 Async Service Account
 ---------------------
 
